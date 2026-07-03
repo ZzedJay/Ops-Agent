@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestFileStoreUpsertAndTransition(t *testing.T) {
@@ -39,6 +40,39 @@ func TestFileStoreUpsertAndTransition(t *testing.T) {
 	}
 }
 
+func TestFileStoreReload(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "todo.json")
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Upsert(Item{Repo: "o/r", Number: 2, Title: "a", Status: StatusInTodo}); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s2.Get("o/r", 2); !ok {
+		t.Fatal("expected item after reload")
+	}
+	if err := s2.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(path)
+	if err := s2.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if s2.ActiveCount() != 0 {
+		t.Fatalf("expected empty after missing file, got %d", s2.ActiveCount())
+	}
+}
+
 func TestFileStoreShouldEnqueue(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "todo.json")
 	s, _ := Load(path)
@@ -53,6 +87,30 @@ func TestFileStoreShouldEnqueue(t *testing.T) {
 	_ = s.Transition("o/r", 1, StatusDismissed)
 	if s.ShouldEnqueue("o/r", 1) {
 		t.Fatal("dismissed should not re-enqueue")
+	}
+}
+
+func TestFileStoreListOrderStableAfterTransition(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "todo.json")
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC().Add(-time.Hour)
+	for i, num := range []int{1, 2, 3} {
+		if err := s.Upsert(Item{
+			Repo: "o/r", Number: num, Title: "t", Status: StatusInTodo,
+			CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Transition("o/r", 3, StatusReady); err != nil {
+		t.Fatal(err)
+	}
+	list := s.List()
+	if len(list) != 3 || list[2].Number != 3 || list[2].Status != StatusReady {
+		t.Fatalf("list=%+v", list)
 	}
 }
 

@@ -1,42 +1,17 @@
 package tui
 
-import (
-	"context"
-	"sync"
-	"time"
+// webhook_runtime.go — webhook.Runtime 的 TUI 侧别名，注入 UI logger。
 
+import (
 	"github.com/ZzedJay/Ops-Agent/internal/config"
+	"github.com/ZzedJay/Ops-Agent/internal/libtest"
 	"github.com/ZzedJay/Ops-Agent/internal/todo"
 	"github.com/ZzedJay/Ops-Agent/internal/webhook"
 )
 
-type WebhookRuntime struct {
-	mu    sync.Mutex
-	cfg   *config.Config
-	store *todo.FileStore
-	onAdd webhook.OnEnqueue
-	srv   *webhook.Server
-}
+type WebhookRuntime = webhook.Runtime
 
-func NewWebhookRuntime(cfg *config.Config, store *todo.FileStore, onAdd webhook.OnEnqueue) *WebhookRuntime {
-	return &WebhookRuntime{cfg: cfg, store: store, onAdd: onAdd}
-}
-
-func (r *WebhookRuntime) Start() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.srv = webhook.NewServer(r.cfg, r.store, r.onAdd)
-	return r.srv.Start()
-}
-
-func (r *WebhookRuntime) Shutdown() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.srv == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_ = r.srv.Shutdown(ctx)
-	r.srv = nil
+// NewWebhookRuntime 创建 TUI 侧 Webhook 运行时（日志写入 tui.log）。
+func NewWebhookRuntime(cfg *config.Config, store *todo.FileStore, libTest *libtest.FileStore, onEvt webhook.OnEvent) *WebhookRuntime {
+	return webhook.NewRuntime(cfg, store, libTest, onEvt, NewUILogger())
 }

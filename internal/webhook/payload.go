@@ -1,20 +1,45 @@
 package webhook
 
+// payload.go — GitHub Webhook JSON 事件体的 Go 结构映射。
+
 import "github.com/ZzedJay/Ops-Agent/internal/github"
 
+// IssuesEvent GitHub issues 事件 payload。
 type IssuesEvent struct {
 	Action     string     `json:"action"`
 	Issue      Issue      `json:"issue"`
 	Repository Repository `json:"repository"`
 }
 
+type IssueCommentEvent struct {
+	Action     string     `json:"action"`
+	Issue      Issue      `json:"issue"`
+	Comment    Comment    `json:"comment"`
+	Repository Repository `json:"repository"`
+}
+
+type Comment struct {
+	Body string `json:"body"`
+	User User   `json:"user"`
+}
+
+type User struct {
+	Login string `json:"login"`
+	Type  string `json:"type"`
+}
+
 type Issue struct {
-	Number    int        `json:"number"`
-	Title     string     `json:"title"`
-	State     string     `json:"state"`
-	HTMLURL   string     `json:"html_url"`
-	Labels    []Label    `json:"labels"`
-	Assignees []Assignee `json:"assignees"`
+	Number       int          `json:"number"`
+	Title        string       `json:"title"`
+	State        string       `json:"state"`
+	HTMLURL      string       `json:"html_url"`
+	Labels       []Label      `json:"labels"`
+	Assignees    []Assignee   `json:"assignees"`
+	PullRequest  *PullRequest `json:"pull_request,omitempty"`
+}
+
+type PullRequest struct {
+	URL string `json:"url"`
 }
 
 type Label struct {
@@ -26,7 +51,43 @@ type Assignee struct {
 }
 
 type Repository struct {
-	FullName string `json:"full_name"`
+	FullName      string `json:"full_name"`
+	DefaultBranch string `json:"default_branch"`
+}
+
+type PullRequestEvent struct {
+	Action     string       `json:"action"`
+	PullRequest PullRequestPayload `json:"pull_request"`
+	Repository Repository   `json:"repository"`
+}
+
+type PullRequestPayload struct {
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	State  string `json:"state"`
+}
+
+type PushEvent struct {
+	Ref        string     `json:"ref"`
+	Repository Repository `json:"repository"`
+}
+
+type ReleaseEvent struct {
+	Action     string `json:"action"`
+	Release    struct {
+		TagName string `json:"tag_name"`
+		Name    string `json:"name"`
+	} `json:"release"`
+	Repository Repository `json:"repository"`
+}
+
+type RepositoryEvent struct {
+	Action     string     `json:"action"`
+	Repository Repository `json:"repository"`
+}
+
+func (i Issue) IsPullRequest() bool {
+	return i.PullRequest != nil
 }
 
 func (i Issue) ToGitHubIssue() github.Issue {

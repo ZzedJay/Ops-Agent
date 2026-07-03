@@ -1,13 +1,19 @@
 package github
 
+// client.go — 通过 gh CLI 访问 GitHub（Issue、PR、评论、鉴权等），支持 HTTP 代理。
+
 import (
 	"context"
 	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"github.com/ZzedJay/Ops-Agent/internal/config"
+	"github.com/ZzedJay/Ops-Agent/internal/netproxy"
 )
 
+// AuthStatus 表示 gh auth status 解析结果。
 type AuthStatus struct {
 	LoggedIn bool
 	Host     string
@@ -15,15 +21,17 @@ type AuthStatus struct {
 	Raw      string
 }
 
+// Issue 对应 gh issue view --json 的结构。
 type Issue struct {
-	Number    int     `json:"number"`
-	Title     string  `json:"title"`
-	Labels    []Label `json:"labels"`
-	Assignees []User  `json:"assignees"`
-	UpdatedAt string  `json:"updatedAt"`
-	URL       string  `json:"url"`
-	Body      string  `json:"body"`
-	State     string  `json:"state"`
+	Number    int            `json:"number"`
+	Title     string         `json:"title"`
+	Labels    []Label        `json:"labels"`
+	Assignees []User         `json:"assignees"`
+	UpdatedAt string         `json:"updatedAt"`
+	URL       string         `json:"url"`
+	Body      string         `json:"body"`
+	State     string         `json:"state"`
+	Comments  []IssueComment `json:"comments"`
 }
 
 type Label struct {
@@ -32,6 +40,11 @@ type Label struct {
 
 type User struct {
 	Login string `json:"login"`
+}
+
+type IssueComment struct {
+	Author User   `json:"author"`
+	Body   string `json:"body"`
 }
 
 type CheckContext struct {
@@ -44,6 +57,7 @@ type StatusCheckRollup struct {
 	Contexts []CheckContext `json:"contexts"`
 }
 
+// PullRequest 对应 gh pr view --json 的结构。
 type PullRequest struct {
 	Number             int               `json:"number"`
 	Title              string            `json:"title"`
@@ -68,10 +82,34 @@ type IssueListOpts struct {
 	Limit  int
 }
 
-type Client struct{}
+// PRCreateOpts 创建 Pull Request 的参数。
+type PRCreateOpts struct {
+	Repo  string
+	Title string
+	Body  string
+	Base  string
+	Head  string
+	Draft bool
+}
+
+// Client 封装 GitHub CLI（gh）子进程调用，支持代理环境。
+type Client struct {
+	proxy config.ProxyConfig
+}
 
 func NewClient() *Client {
 	return &Client{}
+}
+
+// NewClientWithProxy 创建带代理配置的 gh 客户端。
+func NewClientWithProxy(proxy config.ProxyConfig) *Client {
+	proxy.Normalize()
+	return &Client{proxy: proxy}
+}
+
+func (c *Client) SetProxy(proxy config.ProxyConfig) {
+	proxy.Normalize()
+	c.proxy = proxy
 }
 
 func (c *Client) AuthStatus(ctx context.Context) (*AuthStatus, error) {
@@ -199,7 +237,7 @@ func (c *Client) IssueList(ctx context.Context, opts IssueListOpts) ([]Issue, er
 func (c *Client) IssueView(ctx context.Context, repo string, num int) (*Issue, error) {
 	args := []string{
 		"issue", "view", fmt.Sprintf("%d", num),
-		"--json", "number,title,labels,assignees,updatedAt,url,body,state",
+		"--json", "number,title,labels,assignees,updatedAt,url,body,state,comments",
 	}
 	if repo != "" {
 		args = append(args, "-R", repo)
@@ -270,6 +308,108 @@ func (c *Client) PRChecks(ctx context.Context, repo string, num int) (*ChecksRes
 	return &ChecksResult{Raw: strings.TrimSpace(string(out))}, nil
 }
 
+// PRCreate 创建 PR，返回 PR URL。
+func (c *Client) PRCreate(ctx context.Context, opts PRCreateOpts) (string, error) {
+	args := []string{"pr", "create", "--title", opts.Title, "--body", opts.Body}
+	if opts.Repo != "" {
+		args = append(args, "-R", opts.Repo)
+	}
+	if opts.Base != "" {
+		args = append(args, "--base", opts.Base)
+	}
+	if opts.Head != "" {
+		args = append(args, "--head", opts.Head)
+	}
+	if opts.Draft {
+		args = append(args, "--draft")
+	}
+	out, err := c.run(ctx, args...)
+	if err != nil {
+		return "", err
+	}
+	url := strings.TrimSpace(string(out))
+	if url == "" {
+		return "", fmt.Errorf("gh pr create: empty response")
+	}
+	return url, nil
+}
+
+// PREdit 更新已有 PR 的 title/body（空字段表示不修改）。
+func (c *Client) PREdit(ctx context.Context, repo string, num int, title, body string) error {
+	args := []string{"pr", "edit", fmt.Sprintf("%d", num)}
+	if repo != "" {
+		args = append(args, "-R", repo)
+	}
+	if strings.TrimSpace(title) != "" {
+		args = append(args, "--title", title)
+	}
+	if strings.TrimSpace(body) != "" {
+		args = append(args, "--body", body)
+	}
+	_, err := c.run(ctx, args...)
+	return err
+}
+
+// RepoDefaultBranch 返回仓库默认分支名。
+func (c *Client) RepoDefaultBranch(ctx context.Context, repo string) (string, error) {
+	args := []string{"repo", "view"}
+	if repo != "" {
+		args = append(args, repo)
+	}
+	args = append(args, "--json", "defaultBranchRef")
+	out, err := c.run(ctx, args...)
+	if err != nil {
+		return "", err
+	}
+	var result struct {
+		DefaultBranchRef struct {
+			Name string `json:"name"`
+		} `json:"defaultBranchRef"`
+	}
+	if err := json.Unmarshal(out, &result); err != nil {
+		return "", fmt.Errorf("parse default branch: %w", err)
+	}
+	if result.DefaultBranchRef.Name == "" {
+		return "main", nil
+	}
+	return result.DefaultBranchRef.Name, nil
+}
+
+// CloneRepo 浅克隆仓库到 dest（使用 gh 凭证）。
+func (c *Client) CloneRepo(ctx context.Context, repo, dest string) error {
+	args := []string{"repo", "clone", repo, dest, "--", "--depth", "1"}
+	_, err := c.run(ctx, args...)
+	return err
+}
+
+// GitPull 在已有克隆目录执行 git pull。
+func (c *Client) GitPull(ctx context.Context, dir string, proxy config.ProxyConfig) error {
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "pull", "--ff-only", "--quiet")
+	netproxy.ConfigureCmd(cmd, proxy)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("git pull: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// GitCheckout 切换到分支或 tag。
+func (c *Client) GitCheckout(ctx context.Context, dir, ref string, proxy config.ProxyConfig) error {
+	ref = strings.TrimPrefix(ref, "refs/heads/")
+	ref = strings.TrimPrefix(ref, "refs/tags/")
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "fetch", "--depth", "1", "origin", ref)
+	netproxy.ConfigureCmd(cmd, proxy)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git fetch: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	cmd = exec.CommandContext(ctx, "git", "-C", dir, "checkout", ref)
+	netproxy.ConfigureCmd(cmd, proxy)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git checkout: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func (c *Client) Available() bool {
 	_, err := exec.LookPath("gh")
 	return err == nil
@@ -277,6 +417,7 @@ func (c *Client) Available() bool {
 
 func (c *Client) run(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "gh", args...)
+	netproxy.ConfigureCmd(cmd, c.proxy)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return out, fmt.Errorf("gh %s: %w\n%s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))

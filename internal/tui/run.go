@@ -1,40 +1,57 @@
 package tui
 
+// run.go — TUI 入口：加载 store、启动 Webhook 运行时与 bubbletea Program。
+
 import (
+	"context"
 	"fmt"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/ZzedJay/Ops-Agent/internal/config"
+	"github.com/ZzedJay/Ops-Agent/internal/libtest"
 	"github.com/ZzedJay/Ops-Agent/internal/todo"
 )
 
-// WebhookIssueMsg 由 webhook 服务投递，表示新 issue 已入待办。
-type WebhookIssueMsg struct {
-	Item todo.Item
-}
-
+// Run 启动 TUI 主循环：加载 store、初始化 Webhook 运行时、进入 bubbletea Program。
 func Run(cfg *config.Config) error {
 	store, err := todo.Load(config.TodoStorePath())
 	if err != nil {
 		return fmt.Errorf("todo store: %w", err)
 	}
+	libTestStore, err := libtest.Load(config.LibTestStorePath())
+	if err != nil {
+		return fmt.Errorf("libtest store: %w", err)
+	}
 
-	m := NewModel(cfg, store, nil)
-	p := tea.NewProgram(&m, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	startLogPersistWorker()
+	diagStartupNote()
+	initBackgroundLog()
 
-	runtime := NewWebhookRuntime(cfg, store, func(item todo.Item) {
-		p.Send(WebhookIssueMsg{Item: item})
-	})
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+
+	m := NewModel(cfg, store, libTestStore, nil)
+	m.runCtx = runCtx
+	m.bindInvestigatorLog()
+
+	p := tea.NewProgram(&m, tea.WithAltScreen(), tea.WithFPS(15), tea.WithMouseCellMotion())
+
+	// Webhook 只写 store/日志，不 Post 到 TUI；UI 由 refresh tick 轮询磁盘。
+	runtime := NewWebhookRuntime(cfg, store, libTestStore, nil)
 	m.whRuntime = runtime
 
-	if err := runtime.Start(); err != nil {
-		return fmt.Errorf("webhook: %w", err)
+	shutdown := func() {
+		runCancel()
+		runtime.Shutdown()
 	}
-	defer runtime.Shutdown()
+
+	installSignalHandler(p, shutdown)
 
 	if _, err := p.Run(); err != nil {
+		shutdown()
 		return fmt.Errorf("tui: %w", err)
 	}
+	shutdown()
 	return nil
 }

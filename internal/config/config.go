@@ -1,5 +1,7 @@
 package config
 
+// config.go — 根配置结构、默认值、Load 与路径解析。
+
 import (
 	"fmt"
 	"os"
@@ -11,17 +13,20 @@ import (
 )
 
 const (
-	ModeManual = "manual"
-	ModeSemi   = "semi"
-	ModeFull   = "full"
+	ModeManual = "manual" // 手动：仅聊天触发分析/发布
+	ModeSemi   = "semi"   // 半自动：Worker 分析，用户确认后发布
+	ModeFull   = "full"   // 全自动：分析通过后自动发帖
 )
 
+// Config 是 ops-agent 的根配置，对应 config.yaml。
 type Config struct {
 	IssueWatch      IssueWatchConfig      `yaml:"issue_watch"`
 	Webhook         WebhookConfig         `yaml:"webhook"`
 	IssueAutomation IssueAutomationConfig `yaml:"issue_automation"`
+	LibTest         LibTestConfig         `yaml:"lib_test"`
 	Notify          NotifyConfig          `yaml:"notify"`
 	AI              AIConfig              `yaml:"ai"`
+	Proxy           ProxyConfig           `yaml:"proxy"`
 	CI              CIConfig              `yaml:"ci"`
 }
 
@@ -34,22 +39,26 @@ type IssueWatchConfig struct {
 }
 
 type WebhookConfig struct {
-	Enabled   bool   `yaml:"enabled"`
-	Listen    string `yaml:"listen"`
-	Path      string `yaml:"path"`
-	Secret    string `yaml:"secret"`
-	PublicURL string `yaml:"public_url"` // GitHub App 中填写的公网 Webhook URL（smee/ngrok）
+	Enabled   bool                `yaml:"enabled"`    // 是否启动本地 webhook HTTP 服务
+	Listen    string              `yaml:"listen"`     // 监听地址，如 127.0.0.1:8765
+	Path      string              `yaml:"path"`       // HTTP 路径
+	Secret    string              `yaml:"secret"`     // GitHub HMAC 密钥；空则跳过校验（本地调试）
+	PublicURL string              `yaml:"public_url"` // GitHub Payload URL（smee.io 频道等）
+	Tunnel    WebhookTunnelConfig `yaml:"tunnel"`
 }
 
+// TodoConfig 待办队列容量限制。
 type TodoConfig struct {
 	MaxItems int `yaml:"max_items"`
 }
 
+// IssueAutomationConfig Issue 分析与回复的自动化策略。
 type IssueAutomationConfig struct {
 	Mode               string          `yaml:"mode"`
 	AutoAnalyze        bool            `yaml:"auto_analyze"`
 	ConfirmBeforeReply bool            `yaml:"confirm_before_reply"`
 	AutoReply          AutoReplyConfig `yaml:"auto_reply"`
+	RefactorPR         RefactorPRConfig `yaml:"refactor_pr"`
 	NotifyOnReady      bool            `yaml:"notify_on_ready"`
 	NotifyOnPosted     bool            `yaml:"notify_on_posted"`
 }
@@ -71,16 +80,26 @@ type ChannelConfig struct {
 }
 
 type AIConfig struct {
-	Provider string `yaml:"provider"`
-	BaseURL  string `yaml:"base_url"`
-	Model    string `yaml:"model"`
-	APIKey   string `yaml:"api_key"`
+	Provider     string              `yaml:"provider"` // openai 兼容
+	BaseURL      string              `yaml:"base_url"`
+	Model        string              `yaml:"model"`
+	APIKey       string              `yaml:"api_key"`
+	Investigator InvestigatorConfig  `yaml:"investigator"` // Agent 循环参数
+	RepoContext  RepoContextConfig   `yaml:"repo_context"` // 克隆/符号索引
+	RAG          RAGConfig           `yaml:"rag"`          // 本地知识库
+}
+
+func (c *AIConfig) normalize() {
+	c.Investigator.Normalize()
+	c.RepoContext.Normalize()
+	c.RAG.Normalize()
 }
 
 type CIConfig struct {
-	PRCheckOnEvents []string `yaml:"pr_check_on_events"`
+	PRCheckOnEvents []string `yaml:"pr_check_on_events"` // headless 模式下触发 PR 检测的事件
 }
 
+// Default 返回内置默认配置（首次运行或缺省字段时使用）。
 func Default() *Config {
 	return &Config{
 		IssueWatch: IssueWatchConfig{
@@ -94,6 +113,9 @@ func Default() *Config {
 			Listen:  "127.0.0.1:8765",
 			Path:    "/webhooks/github",
 			Secret:  "",
+			Tunnel: WebhookTunnelConfig{
+				Smee: SmeeTunnelConfig{Enabled: true},
+			},
 		},
 		IssueAutomation: IssueAutomationConfig{
 			Mode:               ModeSemi,
@@ -103,6 +125,17 @@ func Default() *Config {
 				MaxCommentsPerHour: 10,
 				CommentFooter:      "---\n_Posted by Ops-Agent (auto)_",
 			},
+			RefactorPR: RefactorPRConfig{
+				Enabled: false,
+				Trigger: RefactorPRTriggerManual,
+			},
+		},
+		LibTest: LibTestConfig{
+			Enabled:  true,
+			Standard: "arduino-library",
+			AutoRun:  true,
+			OnPush:   true,
+			OnRelease: true,
 		},
 		Notify: NotifyConfig{
 			OnFailure: true,
@@ -117,6 +150,17 @@ func Default() *Config {
 			BaseURL:  "http://127.0.0.1:8080/v1",
 			Model:    "qwen2.5-coder",
 			APIKey:   "local",
+			Investigator: InvestigatorConfig{
+				MaxSteps: 12,
+			},
+			RepoContext: RepoContextConfig{
+				Enabled: true,
+			},
+			RAG: RAGConfig{
+				InjectTopK:      4,
+				SearchTopK:      8,
+				DefaultStandard: "arduino-library",
+			},
 		},
 		CI: CIConfig{
 			PRCheckOnEvents: []string{"pull_request"},
@@ -151,11 +195,16 @@ func Load() (*Config, error) {
 	}
 	if cfg.Webhook.Path == "" {
 		cfg.Webhook.Path = "/webhooks/github"
+	} else if cfg.Webhook.Path[0] != '/' {
+		cfg.Webhook.Path = "/" + cfg.Webhook.Path
 	}
 	if cfg.IssueAutomation.Mode == "" {
 		cfg.IssueAutomation.Mode = ModeSemi
 	}
 
+	cfg.AI.normalize()
+	cfg.IssueAutomation.RefactorPR.Normalize()
+	cfg.Proxy.Normalize()
 	expandEnv(cfg)
 	return cfg, nil
 }
@@ -188,7 +237,9 @@ func resolveConfigPath() (string, error) {
 func expandEnv(cfg *Config) {
 	cfg.AI.BaseURL = os.ExpandEnv(cfg.AI.BaseURL)
 	cfg.AI.APIKey = os.ExpandEnv(cfg.AI.APIKey)
-	cfg.Webhook.Secret = os.ExpandEnv(cfg.Webhook.Secret)
+	cfg.Proxy.HTTPSProxy = os.ExpandEnv(cfg.Proxy.HTTPSProxy)
+	cfg.Proxy.HTTPProxy = os.ExpandEnv(cfg.Proxy.HTTPProxy)
+	cfg.Proxy.NoProxy = os.ExpandEnv(cfg.Proxy.NoProxy)
 	for name, ch := range cfg.Notify.Channels {
 		ch.WebhookURL = os.ExpandEnv(ch.WebhookURL)
 		cfg.Notify.Channels[name] = ch
@@ -222,6 +273,59 @@ func (c *IssueAutomationConfig) SetMode(mode string) {
 	}
 }
 
+// IsValidMode 判断是否为支持的自动化模式。
+func IsValidMode(mode string) bool {
+	switch strings.ToLower(mode) {
+	case ModeManual, ModeSemi, ModeFull:
+		return true
+	default:
+		return false
+	}
+}
+
+// ModeTitle 返回模式的中文名称。
+func ModeTitle(mode string) string {
+	switch mode {
+	case ModeManual:
+		return "手动"
+	case ModeFull:
+		return "全自动"
+	default:
+		return "半自动"
+	}
+}
+
+// ModeDescription 返回模式的简要说明。
+func ModeDescription(mode string) string {
+	switch mode {
+	case ModeManual:
+		return "Issue 入待办后仅展示，不自动分析或回复"
+	case ModeFull:
+		return "自动 AI 分析并回复 issue，无需人工确认"
+	default:
+		return "自动 AI 分析并生成回复草稿，发送前需人工确认"
+	}
+}
+
+func (c *IssueAutomationConfig) ModeSummary() string {
+	return fmt.Sprintf("%s (%s) — %s", c.ModeLabel(), ModeTitle(c.Mode), ModeDescription(c.Mode))
+}
+
+// FormatModesHelp 列出全部模式及说明；current 为当前模式时在对应行前加 *。
+func FormatModesHelp(current string) string {
+	modes := []string{ModeManual, ModeSemi, ModeFull}
+	var b strings.Builder
+	b.WriteString("模式说明:\n")
+	for _, mode := range modes {
+		prefix := "  "
+		if mode == current {
+			prefix = "* "
+		}
+		b.WriteString(fmt.Sprintf("%s%s (%s) — %s\n", prefix, mode, ModeTitle(mode), ModeDescription(mode)))
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
 func TodoStorePath() string {
 	if p := os.Getenv("OPS_AGENT_DATA"); p != "" {
 		return filepath.Join(p, "todo.json")
@@ -235,6 +339,38 @@ func TodoStorePath() string {
 		return filepath.Join(home, ".local", "share", "ops-agent", "todo.json")
 	}
 	return "todo.json"
+}
+
+// LogFilePath TUI 会话日志（纯文本，可 tail -f 或编辑器打开）。
+func LogFilePath() string {
+	if p := os.Getenv("OPS_AGENT_DATA"); p != "" {
+		return filepath.Join(p, "logs", "tui.log")
+	}
+	if runtime.GOOS == "windows" {
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			return filepath.Join(appData, "ops-agent", "logs", "tui.log")
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".local", "share", "ops-agent", "logs", "tui.log")
+	}
+	return filepath.Join("logs", "tui.log")
+}
+
+// DiagLogFilePath TUI 诊断日志（性能/桥接/慢 Update，tail -f 排查卡顿）。
+func DiagLogFilePath() string {
+	if p := os.Getenv("OPS_AGENT_DATA"); p != "" {
+		return filepath.Join(p, "logs", "tui-diag.log")
+	}
+	if runtime.GOOS == "windows" {
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			return filepath.Join(appData, "ops-agent", "logs", "tui-diag.log")
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".local", "share", "ops-agent", "logs", "tui-diag.log")
+	}
+	return filepath.Join("logs", "tui-diag.log")
 }
 
 // WebhookAddr 返回 webhook 监听地址（listen + path）。
